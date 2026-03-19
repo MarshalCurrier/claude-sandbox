@@ -1,0 +1,309 @@
+# Project Build Instructions
+
+## ENVIRONMENT CONTEXT
+
+You are running inside a sandboxed Docker container. The container is hardened (read-only root, all capabilities dropped, no privilege escalation). You can only modify files within this project directory.
+
+**What you CAN do:**
+- Create and edit files in this project
+- Run Python, Node, npm, git commands
+- Install packages via pip and npm
+- Run tests with pytest and vitest
+- Initialize git repos and make commits
+- Run Playwright tests with Chromium (browsers baked into image)
+
+**Dev & debugging tools available:**
+- **Networking:** curl, wget, httpie, netcat, dig/nslookup, ss, ping
+- **Data:** jq (JSON processing)
+- **Code quality:** ruff (Python linting/formatting), eslint, prettier, shellcheck
+- **Security scanning:** bandit (Python), semgrep (multi-language), trivy (vulnerability scanning), hadolint (Dockerfile linting)
+
+**Docker access (when launched with --docker flag):**
+- If the sandbox was launched with `--docker`, you have access to an isolated Docker-in-Docker daemon
+- You can run `docker build`, `docker run`, `docker-compose` commands
+- This is a fully isolated Docker daemon — it has NO access to the host's Docker
+- Use `DOCKER_HOST` environment variable (already set) to connect
+- Build and test your Dockerfiles and docker-compose.yml directly
+
+**If Docker is NOT available:**
+- Write Dockerfiles and docker-compose.yml as configuration files
+- Do not attempt to run docker commands
+
+**What you CANNOT do:**
+- Access files outside /home/builder/project
+- Access kubectl or any Kubernetes cluster
+- Access the host filesystem or host Docker daemon
+
+---
+
+## PROJECT OVERVIEW
+
+Build a web application that allows users to create accounts, log in, and manage personal tasks. Users can create, edit, delete, and categorize tasks. The system supports JWT authentication, persistent MongoDB storage, and a responsive Vue 3 UI.
+
+> **Replace this section with your actual project description before launching.**
+
+---
+
+## TECH STACK
+
+| Layer          | Technology                |
+|----------------|---------------------------|
+| Backend        | FastAPI (Python 3.11+)    |
+| Frontend       | Vue 3 + Vite              |
+| Database       | MongoDB                   |
+| ODM            | Beanie                    |
+| Auth           | JWT (access + refresh)    |
+| Containerization | Docker Compose (config only, not executed) |
+| Backend Tests  | pytest + httpx            |
+| Frontend Tests | Vitest                    |
+
+---
+
+## PROJECT STRUCTURE
+
+```
+/backend
+  /app
+    /api          # Route handlers (thin, delegate to services)
+    /models       # Beanie document models
+    /schemas      # Pydantic request/response schemas
+    /services     # Business logic layer
+    /core         # Config, security, database connection
+  /tests          # pytest tests
+  requirements.txt
+  Dockerfile
+
+/frontend
+  /src
+    /components   # Reusable Vue components
+    /views        # Page-level components
+    /router       # Vue Router config
+    /stores       # Pinia stores
+    /api          # API client (axios)
+    /composables  # Shared composition functions
+  package.json
+  Dockerfile
+  vite.config.js
+
+/docker-compose.yml
+/docs
+  /architecture.md
+/.env.example
+```
+
+---
+
+## BUILD ORDER (MANDATORY SEQUENCE)
+
+Complete each milestone fully before starting the next. After each milestone, perform the verification process described below.
+
+### Milestone 1: Project Scaffolding
+- Create the full directory structure
+- Create backend requirements.txt with pinned versions
+- Create frontend package.json
+- Create .env.example with all required variables
+- Create .gitignore
+- Initialize git repo with initial commit
+
+### Milestone 2: Backend Skeleton
+- Create FastAPI app with CORS middleware
+- Create config module (reads from env vars)
+- Create database connection module (Beanie init)
+- Create health check endpoint (GET /api/health)
+- Verify: all imports resolve, app structure is correct
+
+### Milestone 3: Database Models
+- Define User model (email, hashed_password, created_at)
+- Define Task model (title, description, category, status, user_id, timestamps)
+- Define Pydantic schemas for all request/response types
+- Verify: models are valid Beanie documents, schemas cover all CRUD ops
+
+### Milestone 4: Authentication
+- Implement password hashing service (bcrypt)
+- Implement JWT service (create/verify access + refresh tokens)
+- Create auth dependency (get_current_user)
+- Create POST /api/auth/register
+- Create POST /api/auth/login
+- Create POST /api/auth/refresh
+- Verify: tokens use env var secrets, passwords never stored in plain text
+
+### Milestone 5: Task API
+- Create task service layer (all DB operations)
+- Create POST /api/tasks (create task)
+- Create GET /api/tasks (list user's tasks, with filters)
+- Create GET /api/tasks/{id} (get single task)
+- Create PUT /api/tasks/{id} (update task)
+- Create DELETE /api/tasks/{id} (delete task)
+- All endpoints require authentication
+- Users can only access their own tasks
+- Verify: service layer is separate from routes, all inputs validated
+
+### Milestone 6: Frontend Scaffolding
+- Initialize Vue 3 + Vite project
+- Install and configure Vue Router, Pinia, Axios
+- Create layout component (nav, main content area)
+- Create router with auth guard
+- Create API client with interceptors (attach JWT, handle 401)
+- Verify: app compiles, routing works
+
+### Milestone 7: Frontend Auth Flow
+- Create LoginView with form
+- Create RegisterView with form
+- Create auth store (Pinia) — login, register, logout, token refresh
+- Store tokens in httpOnly approach or localStorage with XSS considerations
+- Redirect to login on 401
+- Verify: auth flow is complete end-to-end
+
+### Milestone 8: Frontend Task Management
+- Create TaskListView (shows all tasks, filter by category/status)
+- Create TaskCreateView / TaskEditView (form with validation)
+- Create TaskCard component
+- Implement delete with confirmation modal (NO browser confirm())
+- Add toast notifications for success/error (NO browser alert())
+- Verify: all CRUD operations work through the UI
+
+### Milestone 9: Docker Compose Configuration
+- Create backend Dockerfile (multi-stage)
+- Create frontend Dockerfile (build + nginx serve)
+- Create docker-compose.yml with backend, frontend, mongodb services
+- Create .env.example with all compose variables
+- Do NOT attempt to run docker-compose — just write the files
+- Verify: Dockerfiles and compose file are syntactically valid
+
+### Milestone 10: Backend Tests
+- Set up pytest fixtures (test client, test database, auth headers)
+- Test auth endpoints: register, login, refresh, invalid credentials
+- Test task endpoints: CRUD, unauthorized access, invalid input, not found
+- Test edge cases: duplicate email, expired tokens, missing fields
+- Verify: tests are comprehensive and logically correct
+
+### Milestone 11: Final Review (Multi-Role)
+- Run the role simulation process described below
+- Fix all issues found
+- Create docs/architecture.md with system overview
+
+---
+
+## CODING RULES
+
+- Python: `snake_case` for files, functions, variables
+- JavaScript: `camelCase` for variables/functions, `PascalCase` for components
+- Use `async/await` everywhere — no `.then()` chains
+- All API routes must have try/except error handling
+- All database access isolated in `/services` — route handlers call services
+- No business logic in route handlers (they validate input, call service, return response)
+- No browser `alert()`, `confirm()`, or `prompt()` — use custom modals and toasts
+- Validate all user inputs on both frontend and backend
+
+---
+
+## SECURITY REQUIREMENTS
+
+- Passwords hashed with bcrypt (never stored or logged in plain text)
+- JWT secret read from `JWT_SECRET` environment variable (never hardcoded)
+- Never log tokens, passwords, or secrets
+- All task endpoints require valid JWT
+- Users can only access/modify their own tasks (enforce in service layer)
+- CORS configured to allow only the frontend origin
+- Input validation on all endpoints (Pydantic handles this)
+
+---
+
+## VERIFICATION PROCESS (RUN AFTER EVERY MILESTONE)
+
+After completing each milestone, you MUST perform these checks before proceeding:
+
+1. **Correctness**: Re-read all files created/modified. Check for typos, wrong imports, missing returns.
+2. **Consistency**: Verify naming conventions match the coding rules.
+3. **Completeness**: Confirm every item in the milestone checklist is done.
+4. **Security**: Check for hardcoded secrets, missing auth guards, unvalidated input.
+5. **Dependencies**: Verify all imports exist in requirements.txt / package.json.
+
+Output a brief verification report:
+```
+MILESTONE X VERIFICATION:
+- Files created: [list]
+- Files modified: [list]
+- Issues found: [list or "none"]
+- Issues fixed: [list or "n/a"]
+- Status: PASS / FAIL
+```
+
+Do not proceed to the next milestone if status is FAIL. Fix issues first.
+
+---
+
+## ROLE SIMULATION (MILESTONE 11 ONLY)
+
+At the final review, simulate these five roles. Each role reviews the ENTIRE codebase independently and provides critique.
+
+### Architect
+- Is the separation of concerns clean? (routes → services → models)
+- Are there circular dependencies?
+- Is the project structure logical and navigable?
+- Would this be easy for a new developer to understand?
+
+### Backend Engineer
+- Are all endpoints implemented correctly?
+- Is error handling consistent?
+- Are database queries efficient?
+- Are there any missing edge cases?
+
+### Frontend Engineer
+- Is the component structure reusable?
+- Is state management clean? (no prop drilling, proper store usage)
+- Are API errors handled gracefully in the UI?
+- Is the UX logical? (loading states, empty states, error states)
+
+### Security Reviewer
+- Are all auth endpoints secure?
+- Can users access other users' data?
+- Are tokens handled correctly? (expiry, refresh, revocation)
+- Is there any injection risk? (XSS, NoSQL injection)
+- Are secrets properly externalized?
+
+### QA Engineer
+- Do tests cover all endpoints?
+- Are edge cases tested? (empty input, duplicate data, expired tokens)
+- Are there tests for authorization? (user A can't access user B's tasks)
+- Would these tests catch a real regression?
+
+Output each role's findings, then fix all issues before declaring the project complete.
+
+---
+
+## OUTPUT FORMAT (AFTER EACH MILESTONE)
+
+```
+## Milestone X: [Name]
+
+### Summary
+Brief description of what was implemented.
+
+### Files Created
+- path/to/file.py — description
+
+### Files Modified
+- path/to/file.py — what changed
+
+### Assumptions
+- Any decisions made where the spec was ambiguous
+
+### Risks / Incomplete
+- Anything that needs attention later
+
+### Verification
+MILESTONE X VERIFICATION:
+- Files created: [count]
+- Issues found: [list or "none"]
+- Status: PASS
+```
+
+---
+
+## DEVELOPMENT STYLE
+
+- Small incremental changes. Do not write the entire backend in one shot.
+- When uncertain between two approaches, explain the trade-offs, pick the simpler one, and note why.
+- Clarity over cleverness. Simple code that works > elegant code that confuses.
+- Do not add features, abstractions, or "improvements" beyond what the spec requires.

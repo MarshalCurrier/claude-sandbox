@@ -1,0 +1,728 @@
+#!/bin/bash
+set -euo pipefail
+
+# Prevent Git Bash (MSYS/MinGW) from mangling mount paths
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL="*"
+
+# ============================================================
+# Claude Code Sandbox — single entry point
+# ============================================================
+# Drop into any directory and run this, or use the menu.
+#
+# Auth: Uses your host's `claude login` session (~/.claude/.credentials.json)
+#       No API key needed.
+#
+# Usage:
+#   sandbox                         Interactive menu
+#   sandbox .                       Launch (no database)
+#   sandbox --db .                  Launch with PostgreSQL
+#   sandbox --db --auto .           Launch with PostgreSQL, fully hands-off
+#   sandbox --docker .              Launch with isolated Docker (DinD)
+#   sandbox --db --docker --auto .  Launch with PostgreSQL + Docker, hands-off
+#   sandbox new my-app              Create new project + launch
+#   sandbox build                   Rebuild the Docker image
+#   sandbox help                    Show help
+# ============================================================
+
+SANDBOX_DIR="$(cd "$(dirname "$0")" && pwd)"
+IMAGE_NAME="claude-sandbox"
+SESSION_ID="$$"
+NETWORK_NAME="claude-sandbox-net-${SESSION_ID}"
+POSTGRES_CONTAINER="claude-sandbox-postgres-${SESSION_ID}"
+DIND_CONTAINER="claude-sandbox-dind-${SESSION_ID}"
+
+# On Windows (Git Bash/MSYS), $HOME is /c/Users/... which Docker can't resolve
+# for bind mounts. Convert to C:/Users/... format for Docker.
+if command -v cygpath &>/dev/null; then
+    DOCKER_HOME="$(cygpath -m "$HOME")"
+else
+    DOCKER_HOME="$HOME"
+fi
+CLAUDE_DIR="$DOCKER_HOME/.claude"
+
+# ── Colors ──────────────────────────────────────────────────
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m'
+
+# ── Cleanup trap ────────────────────────────────────────────
+
+USE_DB=false
+USE_DOCKER=false
+cleanup() {
+    if [ "$USE_DB" = true ] || [ "$USE_DOCKER" = true ]; then
+        echo ""
+        echo -e "${DIM}Cleaning up...${NC}"
+        docker stop "$POSTGRES_CONTAINER" 2>/dev/null || true
+        docker stop "$DIND_CONTAINER" 2>/dev/null || true
+        docker network rm "$NETWORK_NAME" 2>/dev/null || true
+        echo -e "${DIM}Sidecars stopped. Network removed.${NC}"
+    fi
+}
+trap cleanup EXIT
+
+# ── Helpers ─────────────────────────────────────────────────
+
+print_banner() {
+    echo ""
+    echo -e "${CYAN}╔══════════════════════════════════════════╗${NC}"
+    echo -e "${CYAN}║${NC}  ${BOLD}Claude Code Sandbox${NC}  ${DIM}(hardened container)${NC}  ${CYAN}║${NC}"
+    echo -e "${CYAN}╚══════════════════════════════════════════╝${NC}"
+    echo ""
+}
+
+print_status() {
+    local image_status auth_status gitconfig_status
+
+    if docker image inspect "$IMAGE_NAME" &>/dev/null; then
+        image_status="${GREEN}yes${NC}"
+    else
+        image_status="${RED}not built${NC}"
+    fi
+
+    if [ -f "$CLAUDE_DIR/.credentials.json" ]; then
+        auth_status="${GREEN}logged in${NC}"
+    else
+        auth_status="${RED}not logged in${NC}"
+    fi
+
+    if [ -f "$HOME/.gitconfig" ]; then
+        gitconfig_status="${GREEN}found${NC}"
+    else
+        gitconfig_status="${YELLOW}missing (optional)${NC}"
+    fi
+
+    echo -e "  Docker image:    $image_status"
+    echo -e "  Claude auth:     $auth_status"
+    echo -e "  Git config:      $gitconfig_status"
+    echo ""
+}
+
+ensure_image() {
+    if ! docker image inspect "$IMAGE_NAME" &>/dev/null; then
+        echo -e "${YELLOW}Docker image not found. Building now...${NC}"
+        echo ""
+        docker build -t "$IMAGE_NAME" "$SANDBOX_DIR"
+        echo ""
+        echo -e "${GREEN}Image built successfully.${NC}"
+        echo ""
+    fi
+}
+
+ensure_auth() {
+    if [ ! -f "$CLAUDE_DIR/.credentials.json" ]; then
+        echo -e "${RED}Claude Code is not logged in.${NC}"
+        echo ""
+        echo "  Run this on your host (outside the sandbox):"
+        echo ""
+        echo "    claude login"
+        echo ""
+        echo "  This opens a browser to authenticate with your Claude account."
+        echo "  Once logged in, run sandbox again."
+        echo ""
+        exit 1
+    fi
+}
+
+start_postgres() {
+    echo -e "${CYAN}Starting PostgreSQL...${NC}"
+
+    # Clean up any leftover Postgres container
+    docker stop "$POSTGRES_CONTAINER" 2>/dev/null || true
+    docker rm "$POSTGRES_CONTAINER" 2>/dev/null || true
+
+    # Start PostgreSQL (network already created by launch_sandbox)
+    docker run -d --rm \
+        --name "$POSTGRES_CONTAINER" \
+        --network "$NETWORK_NAME" \
+        -e POSTGRES_USER=sandbox \
+        -e POSTGRES_PASSWORD=sandbox \
+        -e POSTGRES_DB=sandbox \
+        postgres:16-alpine >/dev/null
+
+    # Wait for postgres to be ready
+    echo -ne "  Waiting for PostgreSQL"
+    local retries=0
+    while ! docker exec "$POSTGRES_CONTAINER" pg_isready -U sandbox -q 2>/dev/null; do
+        echo -n "."
+        sleep 1
+        retries=$((retries + 1))
+        if [ $retries -ge 30 ]; then
+            echo ""
+            echo -e "${RED}PostgreSQL failed to start after 30 seconds.${NC}"
+            exit 1
+        fi
+    done
+    echo -e " ${GREEN}ready${NC}"
+    echo ""
+}
+
+start_dind() {
+    echo -e "${CYAN}Starting Docker-in-Docker...${NC}"
+
+    # Clean up any leftover DinD container
+    docker stop "$DIND_CONTAINER" 2>/dev/null || true
+    docker rm "$DIND_CONTAINER" 2>/dev/null || true
+
+    # Start DinD (network already created by launch_sandbox) — privileged is required for the nested Docker daemon,
+    # but this is isolated from the host. The sandbox container itself
+    # stays hardened and only talks to this daemon via DOCKER_HOST.
+    docker run -d --rm \
+        --name "$DIND_CONTAINER" \
+        --network "$NETWORK_NAME" \
+        --privileged \
+        -e DOCKER_TLS_CERTDIR="" \
+        docker:dind --storage-driver overlay2 >/dev/null
+
+    # Wait for DinD daemon to be ready
+    echo -ne "  Waiting for Docker daemon"
+    local retries=0
+    while ! docker exec "$DIND_CONTAINER" docker info &>/dev/null; do
+        echo -n "."
+        sleep 1
+        retries=$((retries + 1))
+        if [ $retries -ge 30 ]; then
+            echo ""
+            echo -e "${RED}Docker-in-Docker failed to start after 30 seconds.${NC}"
+            exit 1
+        fi
+    done
+    echo -e " ${GREEN}ready${NC}"
+    echo ""
+}
+
+launch_sandbox() {
+    local project_dir="$1"
+    local with_db="${2:-false}"
+    local auto_mode="${3:-false}"
+    local with_docker="${4:-false}"
+
+    # Resolve to absolute path (use cygpath on Windows for Docker-compatible paths)
+    project_dir="$(cd "$project_dir" 2>/dev/null && pwd)"
+    if command -v cygpath &>/dev/null; then
+        project_dir="$(cygpath -m "$project_dir")"
+    fi
+
+    if [ ! -d "$project_dir" ]; then
+        echo -e "${RED}Error: $project_dir is not a valid directory${NC}"
+        exit 1
+    fi
+
+    ensure_image
+    ensure_auth
+
+    # Build optional mount flags
+    local -a optional_mounts=()
+    local -a network_flags=()
+    local -a db_env=()
+
+    # Git config
+    local gitconfig_status="skipped"
+    if [ -f "$HOME/.gitconfig" ]; then
+        optional_mounts+=(-v "$DOCKER_HOME/.gitconfig:/home/builder/.gitconfig:ro")
+        gitconfig_status="mounted (ro)"
+    fi
+
+    # Claude auth + config — mounted into .claude-host (ro), copied to .claude (rw tmpfs) by entrypoint
+    optional_mounts+=(-v "$CLAUDE_DIR/.credentials.json:/home/builder/.claude-host/.credentials.json:ro")
+    if [ -f "$DOCKER_HOME/.claude.json" ]; then
+        optional_mounts+=(-v "$DOCKER_HOME/.claude.json:/home/builder/.claude-host/.claude.json:ro")
+    fi
+    if [ -f "$CLAUDE_DIR/settings.json" ]; then
+        optional_mounts+=(-v "$CLAUDE_DIR/settings.json:/home/builder/.claude-host/settings.json:ro")
+    fi
+    if [ -d "$CLAUDE_DIR/statsig" ]; then
+        optional_mounts+=(-v "$CLAUDE_DIR/statsig:/home/builder/.claude-host/statsig:ro")
+    fi
+
+    # Create shared network if any sidecars are needed
+    if [ "$with_db" = true ] || [ "$with_docker" = true ]; then
+        # Ensure clean network
+        if docker network inspect "$NETWORK_NAME" &>/dev/null; then
+            for cid in $(docker network inspect "$NETWORK_NAME" -f '{{range .Containers}}{{.Name}} {{end}}' 2>/dev/null); do
+                docker network disconnect -f "$NETWORK_NAME" "$cid" 2>/dev/null || true
+            done
+            docker network rm "$NETWORK_NAME" 2>/dev/null || true
+        fi
+        docker network create "$NETWORK_NAME" >/dev/null 2>&1 || true
+        network_flags+=(--network "$NETWORK_NAME")
+    fi
+
+    # Database
+    local db_status="none"
+    if [ "$with_db" = true ]; then
+        USE_DB=true
+        start_postgres
+        db_env+=(-e "DATABASE_URL=postgresql+asyncpg://sandbox:sandbox@${POSTGRES_CONTAINER}:5432/sandbox")
+        db_env+=(-e "DATABASE_URL_SYNC=postgresql://sandbox:sandbox@${POSTGRES_CONTAINER}:5432/sandbox")
+        db_env+=(-e "POSTGRES_HOST=${POSTGRES_CONTAINER}")
+        db_env+=(-e "POSTGRES_PORT=5432")
+        db_env+=(-e "POSTGRES_USER=sandbox")
+        db_env+=(-e "POSTGRES_PASSWORD=sandbox")
+        db_env+=(-e "POSTGRES_DB=sandbox")
+        db_status="${GREEN}PostgreSQL 16 @ ${POSTGRES_CONTAINER}:5432${NC}"
+    fi
+
+    # Docker-in-Docker sidecar
+    local -a docker_env=()
+    local docker_status="none"
+    if [ "$with_docker" = true ]; then
+        USE_DOCKER=true
+        start_dind
+        docker_env+=(-e "DOCKER_HOST=tcp://${DIND_CONTAINER}:2375")
+        docker_status="${GREEN}DinD @ ${DIND_CONTAINER}:2375 (isolated)${NC}"
+    fi
+
+    # Auto mode (--dangerously-skip-permissions inside container)
+    local -a claude_args=()
+    local auto_status="off"
+    if [ "$auto_mode" = true ]; then
+        claude_args+=(--dangerously-skip-permissions)
+        auto_status="${YELLOW}ON — all tool calls auto-approved${NC}"
+    fi
+
+    # Check for CLAUDE.md
+    local claudemd_status
+    if [ -f "$project_dir/CLAUDE.md" ]; then
+        claudemd_status="${GREEN}found${NC}"
+    else
+        claudemd_status="${YELLOW}not found${NC}"
+    fi
+
+    echo -e "${CYAN}═══════════════════════════════════════════${NC}"
+    echo -e "  ${BOLD}Launching sandbox${NC}"
+    echo -e "${CYAN}═══════════════════════════════════════════${NC}"
+    echo -e "  Project:     $project_dir"
+    echo -e "  CLAUDE.md:   $claudemd_status"
+    echo -e "  Auth:        Claude login session"
+    echo -e "  Database:    $db_status"
+    echo -e "  Docker:      $docker_status"
+    echo -e "  Auto mode:   $auto_status"
+    echo -e "  Filesystem:  read-only root"
+    echo -e "  Caps:        ALL dropped"
+    echo -e "  Privesc:     blocked"
+    echo -e "  Git config:  $gitconfig_status"
+    echo -e "${CYAN}═══════════════════════════════════════════${NC}"
+    echo ""
+    echo -e "  ${DIM}Writable: project dir + /tmp only${NC}"
+    if [ "$with_db" = true ]; then
+        echo -e "  ${DIM}Database: postgresql+asyncpg://sandbox:sandbox@${POSTGRES_CONTAINER}:5432/sandbox${NC}"
+    fi
+    if [ "$with_docker" = true ]; then
+        echo -e "  ${DIM}Docker:   tcp://${DIND_CONTAINER}:2375 (isolated daemon)${NC}"
+    fi
+    echo -e "  ${DIM}Exit: type /exit or Ctrl+C${NC}"
+    echo ""
+
+    docker run -it --rm \
+        --name "claude-sandbox-${SESSION_ID}" \
+        --hostname claude-sandbox \
+        --init \
+        --read-only \
+        --cap-drop=ALL \
+        --security-opt no-new-privileges \
+        --memory=4g \
+        --cpus=2 \
+        --tmpfs /tmp \
+        --tmpfs /run \
+        --tmpfs /home/builder/.cache \
+        --tmpfs /home/builder/.local \
+        --tmpfs /home/builder/.npm-global \
+        --tmpfs /home/builder/.config \
+        --tmpfs /home/builder/.claude:uid=1001,gid=1001 \
+        "${network_flags[@]}" \
+        -v "$project_dir:/home/builder/project" \
+        "${optional_mounts[@]}" \
+        "${db_env[@]}" \
+        "${docker_env[@]}" \
+        -e HOME="/home/builder" \
+        -e npm_config_cache="/tmp/.npm" \
+        -e PIP_CACHE_DIR="/tmp/.pip" \
+        "$IMAGE_NAME" "${claude_args[@]}"
+}
+
+create_project() {
+    local project_name="$1"
+    local parent_dir="${2:-$(pwd)}"
+    local project_dir="$parent_dir/$project_name"
+
+    if [ -d "$project_dir" ]; then
+        echo -e "${YELLOW}Directory already exists: $project_dir${NC}"
+        echo -n "  Launch sandbox in existing directory? (y/n): "
+        read -r answer
+        if [ "$answer" != "y" ]; then
+            exit 0
+        fi
+        echo -n "  Include PostgreSQL database? (y/n) [n]: "
+        read -r want_db
+        echo -n "  Auto mode (skip all permission prompts)? (y/n) [n]: "
+        read -r want_auto
+        launch_sandbox "$project_dir" "$([ "${want_db:-n}" = "y" ] && echo true || echo false)" "$([ "${want_auto:-n}" = "y" ] && echo true || echo false)"
+        return
+    fi
+
+    echo ""
+    echo -e "${BOLD}New Project Setup${NC}"
+    echo -e "${DIM}Answer a few questions to generate your CLAUDE.md build plan.${NC}"
+    echo -e "${DIM}Press Enter to accept defaults shown in [brackets].${NC}"
+    echo ""
+
+    # ── Gather project info ──
+    echo -n "  Project description (1-2 sentences): "
+    read -r proj_description
+    if [ -z "$proj_description" ]; then
+        proj_description="A web application. (Update this description in CLAUDE.md)"
+    fi
+
+    echo ""
+    echo "  Tech stack presets:"
+    echo "    1) FastAPI + Vue 3 + MongoDB       (default)"
+    echo "    2) FastAPI + Vue 3 + PostgreSQL"
+    echo "    3) Express + React + MongoDB"
+    echo "    4) Django + Vue 3 + PostgreSQL"
+    echo "    5) Custom (edit CLAUDE.md manually)"
+    echo ""
+    echo -n "  Choose [1]: "
+    read -r stack_choice
+    stack_choice="${stack_choice:-1}"
+
+    local backend frontend database odm backend_test frontend_test
+    case "$stack_choice" in
+        1)
+            backend="FastAPI (Python 3.11+)"
+            frontend="Vue 3 + Vite"
+            database="MongoDB"
+            odm="Beanie"
+            backend_test="pytest + httpx"
+            frontend_test="Vitest"
+            ;;
+        2)
+            backend="FastAPI (Python 3.11+)"
+            frontend="Vue 3 + Vite"
+            database="PostgreSQL"
+            odm="SQLAlchemy 2.0"
+            backend_test="pytest + httpx"
+            frontend_test="Vitest"
+            ;;
+        3)
+            backend="Express.js (Node 20+)"
+            frontend="React 18 + Vite"
+            database="MongoDB"
+            odm="Mongoose"
+            backend_test="Jest + Supertest"
+            frontend_test="Vitest"
+            ;;
+        4)
+            backend="Django 5 (Python 3.11+)"
+            frontend="Vue 3 + Vite"
+            database="PostgreSQL"
+            odm="Django ORM"
+            backend_test="pytest-django"
+            frontend_test="Vitest"
+            ;;
+        5)
+            backend="(edit CLAUDE.md)"
+            frontend="(edit CLAUDE.md)"
+            database="(edit CLAUDE.md)"
+            odm="(edit CLAUDE.md)"
+            backend_test="(edit CLAUDE.md)"
+            frontend_test="(edit CLAUDE.md)"
+            ;;
+        *)
+            echo -e "${RED}Invalid choice. Using default.${NC}"
+            backend="FastAPI (Python 3.11+)"
+            frontend="Vue 3 + Vite"
+            database="MongoDB"
+            odm="Beanie"
+            backend_test="pytest + httpx"
+            frontend_test="Vitest"
+            ;;
+    esac
+
+    echo ""
+    echo -n "  Include authentication? (y/n) [y]: "
+    read -r include_auth
+    include_auth="${include_auth:-y}"
+
+    echo -n "  Include Docker Compose config? (y/n) [y]: "
+    read -r include_docker
+    include_docker="${include_docker:-y}"
+
+    echo -n "  Include PostgreSQL database? (y/n) [n]: "
+    read -r want_db
+    local with_db="$([ "${want_db:-n}" = "y" ] && echo true || echo false)"
+
+    echo ""
+    echo -e "${CYAN}═══════════════════════════════════════════${NC}"
+    echo -e "  ${BOLD}Project Summary${NC}"
+    echo -e "${CYAN}═══════════════════════════════════════════${NC}"
+    echo "  Name:        $project_name"
+    echo "  Location:    $project_dir"
+    echo "  Description: $proj_description"
+    echo "  Backend:     $backend"
+    echo "  Frontend:    $frontend"
+    echo "  Database:    $database"
+    echo "  Auth:        $([ "$include_auth" = "y" ] && echo "JWT" || echo "none")"
+    echo "  Docker:      $([ "$include_docker" = "y" ] && echo "yes" || echo "no")"
+    echo "  Live DB:     $([ "$with_db" = true ] && echo "PostgreSQL 16" || echo "no")"
+    echo -e "${CYAN}═══════════════════════════════════════════${NC}"
+    echo ""
+    echo -n "  Create project and launch sandbox? (y/n): "
+    read -r confirm
+    if [ "$confirm" != "y" ]; then
+        echo "Aborted."
+        exit 0
+    fi
+
+    # ── Create directory and generate CLAUDE.md ──
+    mkdir -p "$project_dir"
+
+    # Start from template and substitute values
+    if [ -f "$SANDBOX_DIR/CLAUDE.md.template" ]; then
+        cp "$SANDBOX_DIR/CLAUDE.md.template" "$project_dir/CLAUDE.md"
+    else
+        echo -e "${RED}Warning: CLAUDE.md.template not found at $SANDBOX_DIR${NC}"
+        echo "  Creating minimal CLAUDE.md instead."
+        cat > "$project_dir/CLAUDE.md" << 'MINIMAL_EOF'
+# Project Build Instructions
+
+## PROJECT OVERVIEW
+
+(Describe your project here)
+
+## CODING RULES
+
+- Use async/await everywhere
+- All API routes must include error handling
+- Validate all user inputs
+MINIMAL_EOF
+    fi
+
+    # Apply customizations to CLAUDE.md
+    local claudemd="$project_dir/CLAUDE.md"
+
+    # Replace project description
+    sed -i "s|Build a web application that allows users to create accounts, log in, and manage personal tasks.*|$proj_description|" "$claudemd"
+    # Remove the "replace this" hint if it exists
+    sed -i '/Replace this section with your actual project description/d' "$claudemd"
+
+    # Replace tech stack
+    sed -i "s|FastAPI (Python 3.11+)|$backend|g" "$claudemd"
+    sed -i "s|Vue 3 + Vite|$frontend|g" "$claudemd"
+    sed -i "s|MongoDB|$database|g" "$claudemd"
+    sed -i "s|Beanie|$odm|g" "$claudemd"
+    sed -i "s|pytest + httpx|$backend_test|g" "$claudemd"
+    sed -i "s|Vitest|$frontend_test|g" "$claudemd"
+
+    # Remove auth milestones if not wanted
+    if [ "$include_auth" != "y" ]; then
+        sed -i '/### Milestone 4: Authentication/,/### Milestone 5/{ /### Milestone 5/!d; }' "$claudemd"
+        sed -i '/SECURITY REQUIREMENTS/,/---/d' "$claudemd"
+    fi
+
+    # Remove docker milestone if not wanted
+    if [ "$include_docker" != "y" ]; then
+        sed -i '/### Milestone 9: Docker Compose/,/### Milestone 10/{ /### Milestone 10/!d; }' "$claudemd"
+    fi
+
+    echo ""
+    echo -e "${GREEN}Project created at: $project_dir${NC}"
+    echo -e "${DIM}CLAUDE.md has been customized with your choices.${NC}"
+    echo -e "${DIM}You can edit it further before or during the sandbox session.${NC}"
+    echo ""
+
+    # Create .gitignore
+    cat > "$project_dir/.gitignore" << 'GITIGNORE_EOF'
+node_modules/
+__pycache__/
+*.pyc
+.env
+.venv/
+dist/
+build/
+.DS_Store
+*.egg-info/
+.pytest_cache/
+coverage/
+GITIGNORE_EOF
+
+    launch_sandbox "$project_dir" "$with_db"
+}
+
+show_help() {
+    print_banner
+    echo "Usage:"
+    echo "  sandbox                         Interactive menu"
+    echo "  sandbox .                       Launch in current directory"
+    echo "  sandbox --db .                  Launch with PostgreSQL database"
+    echo "  sandbox --docker .              Launch with isolated Docker (DinD)"
+    echo "  sandbox --db --docker .         Launch with PostgreSQL + Docker"
+    echo "  sandbox --db /path/to/project   Launch with PostgreSQL database"
+    echo "  sandbox new <name>              Create new project in current dir"
+    echo "  sandbox new <name> <parent>     Create new project in specific parent dir"
+    echo "  sandbox build                   Build/rebuild the Docker image"
+    echo "  sandbox help                    Show this help"
+    echo ""
+    echo "Flags:"
+    echo "  --db                            Start a PostgreSQL 16 container alongside"
+    echo "                                  the sandbox. Connection details are injected"
+    echo "                                  as DATABASE_URL and POSTGRES_* env vars."
+    echo "                                  PostgreSQL is cleaned up automatically on exit."
+    echo ""
+    echo "  --docker                        Start an isolated Docker-in-Docker (DinD) daemon."
+    echo "                                  The sandbox gets its own Docker daemon — fully"
+    echo "                                  isolated from your host. Claude can build and run"
+    echo "                                  containers. Cleaned up automatically on exit."
+    echo ""
+    echo "  --auto                          Skip all permission prompts inside the container."
+    echo "                                  Claude Code runs fully hands-off. Safe because the"
+    echo "                                  container is hardened — it can only write to your"
+    echo "                                  project directory. Combine with --db for full auto."
+    echo ""
+    echo "Authentication:"
+    echo "  Uses your existing Claude login session (~/.claude/.credentials.json)."
+    echo "  If not logged in, run: claude login"
+    echo ""
+    echo "The sandbox runs Claude Code in a hardened Docker container:"
+    echo "  - Read-only root filesystem"
+    echo "  - All Linux capabilities dropped"
+    echo "  - No privilege escalation"
+    echo "  - Only your project directory is writable"
+    echo "  - /tmp is ephemeral (tmpfs)"
+    echo "  - 4GB memory / 2 CPU limit"
+    echo ""
+    echo "Files:"
+    echo "  CLAUDE.md.template    Base template for new projects"
+    echo "  Dockerfile            Container image definition"
+    echo ""
+}
+
+show_menu() {
+    print_banner
+    print_status
+
+    echo "  What would you like to do?"
+    echo ""
+    echo "    1)  Launch sandbox in ${BOLD}current directory${NC}  $(pwd)"
+    echo "    2)  Launch sandbox in a ${BOLD}specific directory${NC}"
+    echo "    3)  Launch ${BOLD}with PostgreSQL${NC} in current directory"
+    echo "    4)  Launch ${BOLD}with PostgreSQL${NC} in a specific directory"
+    echo "    5)  Launch ${BOLD}with Docker (DinD)${NC} in current directory"
+    echo "    6)  Launch ${BOLD}full stack${NC} (PostgreSQL + Docker + auto mode)"
+    echo "    7)  Create a ${BOLD}new project${NC}  (guided setup)"
+    echo "    8)  ${BOLD}Rebuild${NC} the Docker image"
+    echo "    9)  Help"
+    echo "    q)  Quit"
+    echo ""
+    echo -n "  Choose: "
+    read -r choice
+
+    case "$choice" in
+        1)
+            launch_sandbox "$(pwd)" false false false
+            ;;
+        2)
+            echo -n "  Path to project: "
+            read -r target_dir
+            if [ -z "$target_dir" ]; then
+                echo "No path provided."
+                exit 1
+            fi
+            launch_sandbox "$target_dir" false false false
+            ;;
+        3)
+            launch_sandbox "$(pwd)" true false false
+            ;;
+        4)
+            echo -n "  Path to project: "
+            read -r target_dir
+            if [ -z "$target_dir" ]; then
+                echo "No path provided."
+                exit 1
+            fi
+            launch_sandbox "$target_dir" true false false
+            ;;
+        5)
+            launch_sandbox "$(pwd)" false false true
+            ;;
+        6)
+            echo -n "  Path to project [$(pwd)]: "
+            read -r target_dir
+            target_dir="${target_dir:-$(pwd)}"
+            launch_sandbox "$target_dir" true true true
+            ;;
+        7)
+            echo -n "  Project name: "
+            read -r new_name
+            if [ -z "$new_name" ]; then
+                echo "No name provided."
+                exit 1
+            fi
+            echo -n "  Parent directory [$(pwd)]: "
+            read -r parent
+            parent="${parent:-$(pwd)}"
+            create_project "$new_name" "$parent"
+            ;;
+        8)
+            echo ""
+            docker build -t "$IMAGE_NAME" "$SANDBOX_DIR"
+            echo ""
+            echo -e "${GREEN}Image rebuilt.${NC}"
+            ;;
+        9)
+            show_help
+            ;;
+        q|Q)
+            exit 0
+            ;;
+        *)
+            echo "Invalid choice."
+            exit 1
+            ;;
+    esac
+}
+
+# ── Main ────────────────────────────────────────────────────
+
+# Parse flags
+WITH_DB=false
+AUTO_MODE=false
+WITH_DOCKER=false
+POSITIONAL=()
+for arg in "$@"; do
+    case "$arg" in
+        --db) WITH_DB=true ;;
+        --auto) AUTO_MODE=true ;;
+        --docker) WITH_DOCKER=true ;;
+        *) POSITIONAL+=("$arg") ;;
+    esac
+done
+set -- "${POSITIONAL[@]+"${POSITIONAL[@]}"}"
+
+case "${1:-}" in
+    "")
+        show_menu
+        ;;
+    help|--help|-h)
+        show_help
+        ;;
+    build)
+        echo -e "${CYAN}Building sandbox image...${NC}"
+        docker build -t "$IMAGE_NAME" "$SANDBOX_DIR"
+        echo -e "${GREEN}Done.${NC}"
+        ;;
+    new)
+        project_name="${2:?Usage: sandbox new <project-name> [parent-dir]}"
+        parent_dir="${3:-$(pwd)}"
+        create_project "$project_name" "$parent_dir"
+        ;;
+    *)
+        # Treat argument as a directory path
+        launch_sandbox "$1" "$WITH_DB" "$AUTO_MODE" "$WITH_DOCKER"
+        ;;
+esac

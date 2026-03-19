@@ -1,0 +1,1064 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Claude Sandbox Launcher</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" />
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      background: #0d1117;
+      color: #c9d1d9;
+      height: 100vh;
+      display: flex;
+      overflow: hidden;
+    }
+
+    /* ── Sidebar ── */
+    .sidebar {
+      width: 300px;
+      min-width: 300px;
+      background: #161b22;
+      border-right: 1px solid #30363d;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+
+    .sidebar-header {
+      padding: 14px 16px;
+      border-bottom: 1px solid #30363d;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .sidebar-header h1 { font-size: 15px; font-weight: 600; color: #e6edf3; }
+
+    .logo {
+      width: 24px; height: 24px;
+      background: #da7756; border-radius: 6px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 13px; color: #fff; font-weight: bold;
+    }
+
+    .options-bar {
+      padding: 10px 16px;
+      border-bottom: 1px solid #30363d;
+      display: flex;
+      gap: 14px;
+    }
+
+    .option-toggle {
+      display: flex; align-items: center; gap: 6px;
+      font-size: 11px; color: #8b949e; cursor: pointer; user-select: none;
+    }
+
+    .option-toggle input { display: none; }
+
+    .toggle-track {
+      width: 28px; height: 16px;
+      background: #30363d; border-radius: 8px;
+      position: relative; transition: background 0.2s;
+    }
+
+    .toggle-track::after {
+      content: ''; position: absolute;
+      width: 12px; height: 12px;
+      background: #8b949e; border-radius: 50%;
+      top: 2px; left: 2px;
+      transition: transform 0.2s, background 0.2s;
+    }
+
+    .option-toggle input:checked + .toggle-track { background: #238636; }
+    .option-toggle input:checked + .toggle-track::after { transform: translateX(12px); background: #fff; }
+
+    .tree-container {
+      flex: 1; overflow-y: auto; padding: 6px 0;
+    }
+
+    .tree-container::-webkit-scrollbar { width: 6px; }
+    .tree-container::-webkit-scrollbar-thumb { background: #30363d; border-radius: 3px; }
+
+    .category-header {
+      padding: 5px 16px;
+      font-size: 11px; font-weight: 600;
+      text-transform: uppercase; letter-spacing: 0.5px;
+      color: #8b949e; cursor: pointer;
+      display: flex; align-items: center; gap: 6px;
+    }
+
+    .category-header:hover { color: #c9d1d9; }
+    .category-header .arrow { font-size: 9px; transition: transform 0.15s; }
+    .category-header.collapsed .arrow { transform: rotate(-90deg); }
+
+    .project-list { list-style: none; }
+    .project-list.hidden { display: none; }
+
+    .project-item {
+      padding: 6px 16px 6px 28px;
+      cursor: pointer;
+      display: flex; align-items: center; gap: 8px;
+      transition: background 0.1s;
+      border-left: 2px solid transparent;
+    }
+
+    .project-item:hover { background: #1c2128; }
+    .project-item.active { background: #1c2128; border-left-color: #da7756; }
+
+    .project-icon { font-size: 14px; width: 18px; text-align: center; flex-shrink: 0; }
+
+    .project-info { flex: 1; min-width: 0; }
+
+    .project-name {
+      font-size: 13px; font-weight: 500; color: #e6edf3;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+
+    .project-badges { display: flex; gap: 3px; margin-top: 1px; }
+
+    .badge {
+      font-size: 9px; padding: 0px 4px; border-radius: 3px; font-weight: 500;
+    }
+
+    .badge-claude { background: #da775622; color: #da7756; }
+    .badge-git { background: #f0883e22; color: #f0883e; }
+    .badge-docker { background: #388bfd22; color: #388bfd; }
+
+    /* ── Main area ── */
+    .main {
+      flex: 1; display: flex; flex-direction: column; min-width: 0;
+    }
+
+    /* ── Tab bar ── */
+    .tab-bar {
+      display: flex;
+      background: #161b22;
+      border-bottom: 1px solid #30363d;
+      min-height: 38px;
+      overflow-x: auto;
+      align-items: flex-end;
+    }
+
+    .tab-bar::-webkit-scrollbar { height: 0; }
+
+    .tab {
+      display: flex; align-items: center; gap: 8px;
+      padding: 8px 14px;
+      font-size: 12px; color: #8b949e;
+      cursor: pointer; user-select: none;
+      border-bottom: 2px solid transparent;
+      white-space: nowrap;
+      transition: color 0.1s, background 0.1s;
+      position: relative;
+    }
+
+    .tab:hover { color: #c9d1d9; background: #1c2128; }
+
+    .tab.active {
+      color: #e6edf3;
+      border-bottom-color: #da7756;
+      background: #0d1117;
+    }
+
+    .tab-status {
+      width: 8px; height: 8px; border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .tab-status.working {
+      background: #3fb950;
+      animation: pulse 2s ease-in-out infinite;
+    }
+
+    .tab-status.waiting {
+      background: #d29922;
+      animation: attention 1s ease-in-out infinite;
+    }
+
+    .tab-status.exited { background: #484f58; }
+    .tab-status.connecting { background: #58a6ff; animation: pulse 1s infinite; }
+
+    @keyframes pulse { 50% { opacity: 0.5; } }
+
+    @keyframes attention {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(210, 153, 34, 0.4); }
+      50% { box-shadow: 0 0 0 4px rgba(210, 153, 34, 0); }
+    }
+
+    .tab-close {
+      width: 16px; height: 16px;
+      display: flex; align-items: center; justify-content: center;
+      border-radius: 3px; font-size: 14px; line-height: 1;
+      color: #484f58; cursor: pointer;
+      transition: color 0.1s, background 0.1s;
+    }
+
+    .tab-close:hover { color: #f85149; background: #f8514922; }
+
+    /* Waiting badge on tab */
+    .tab-attention {
+      display: none;
+      font-size: 9px;
+      padding: 0 4px;
+      border-radius: 3px;
+      background: #d2992233;
+      color: #d29922;
+      font-weight: 600;
+    }
+
+    .tab.needs-input .tab-attention { display: inline; }
+
+    /* ── Terminal area ── */
+    .terminal-area {
+      flex: 1;
+      position: relative;
+      background: #0d1117;
+    }
+
+    .terminal-pane {
+      position: absolute;
+      inset: 0;
+      display: none;
+      padding: 4px;
+    }
+
+    .terminal-pane.active { display: block; }
+
+    .terminal-pane .xterm { height: 100%; }
+
+    /* ── Empty state ── */
+    .empty-state {
+      position: absolute; inset: 0;
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+      color: #484f58; gap: 12px;
+    }
+
+    .empty-state .icon { font-size: 48px; opacity: 0.5; }
+    .empty-state p { font-size: 14px; }
+    .empty-state .hint { font-size: 12px; color: #30363d; }
+
+    /* ── Notification banner ── */
+    .notify-banner {
+      display: none;
+      position: fixed;
+      top: 8px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #d29922;
+      color: #0d1117;
+      padding: 6px 16px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      z-index: 100;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+      animation: slideDown 0.3s ease-out;
+      cursor: pointer;
+    }
+
+    .notify-banner.show { display: block; }
+
+    @keyframes slideDown {
+      from { transform: translateX(-50%) translateY(-20px); opacity: 0; }
+      to { transform: translateX(-50%) translateY(0); opacity: 1; }
+    }
+
+    /* ── Context menu ── */
+    .ctx-menu {
+      display: none;
+      position: fixed;
+      background: #1c2128;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 4px 0;
+      z-index: 200;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+      min-width: 140px;
+    }
+
+    .ctx-menu.show { display: block; }
+
+    .ctx-menu-item {
+      padding: 6px 14px;
+      font-size: 12px;
+      color: #c9d1d9;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      gap: 24px;
+    }
+
+    .ctx-menu-item:hover { background: #30363d; }
+    .ctx-menu-item .shortcut { color: #484f58; font-size: 11px; }
+
+    /* ── New project button ── */
+    .new-project-btn {
+      margin: 8px 12px;
+      padding: 7px 0;
+      background: #238636;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.15s;
+    }
+
+    .new-project-btn:hover { background: #2ea043; }
+    .new-project-btn .plus { font-size: 16px; line-height: 1; }
+
+    /* ── Modal overlay ── */
+    .modal-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.6);
+      z-index: 300;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .modal-overlay.show { display: flex; }
+
+    .modal {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 10px;
+      width: 440px;
+      max-height: 90vh;
+      overflow-y: auto;
+      box-shadow: 0 16px 48px rgba(0,0,0,0.5);
+    }
+
+    .modal-header {
+      padding: 16px 20px;
+      border-bottom: 1px solid #30363d;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .modal-header h2 { font-size: 15px; font-weight: 600; color: #e6edf3; }
+
+    .modal-close {
+      background: none; border: none;
+      color: #484f58; font-size: 20px;
+      cursor: pointer; padding: 0 4px;
+      line-height: 1;
+    }
+
+    .modal-close:hover { color: #f85149; }
+
+    .modal-body { padding: 20px; }
+
+    .form-group { margin-bottom: 14px; }
+
+    .form-group label {
+      display: block;
+      font-size: 12px;
+      font-weight: 500;
+      color: #8b949e;
+      margin-bottom: 5px;
+    }
+
+    .form-group input,
+    .form-group select,
+    .form-group textarea {
+      width: 100%;
+      padding: 7px 10px;
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      color: #c9d1d9;
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+
+    .form-group input:focus,
+    .form-group select:focus,
+    .form-group textarea:focus {
+      border-color: #58a6ff;
+    }
+
+    .form-group textarea { resize: vertical; min-height: 60px; }
+
+    .form-row {
+      display: flex;
+      gap: 12px;
+    }
+
+    .form-row .form-group { flex: 1; }
+
+    .form-error {
+      color: #f85149;
+      font-size: 12px;
+      margin-top: 4px;
+      display: none;
+    }
+
+    .modal-footer {
+      padding: 14px 20px;
+      border-top: 1px solid #30363d;
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    .btn {
+      padding: 7px 16px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid #30363d;
+      transition: background 0.15s;
+    }
+
+    .btn-cancel {
+      background: #21262d;
+      color: #c9d1d9;
+    }
+
+    .btn-cancel:hover { background: #30363d; }
+
+    .btn-create {
+      background: #238636;
+      color: #fff;
+      border-color: #238636;
+    }
+
+    .btn-create:hover { background: #2ea043; }
+    .btn-create:disabled { opacity: 0.5; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <div class="sidebar">
+    <div class="sidebar-header">
+      <div class="logo">C</div>
+      <h1>Sandbox Launcher</h1>
+    </div>
+
+    <div class="options-bar">
+      <label class="option-toggle">
+        <input type="checkbox" id="opt-db" />
+        <span class="toggle-track"></span>
+        PostgreSQL
+      </label>
+      <label class="option-toggle">
+        <input type="checkbox" id="opt-docker" />
+        <span class="toggle-track"></span>
+        Docker
+      </label>
+      <label class="option-toggle">
+        <input type="checkbox" id="opt-auto" />
+        <span class="toggle-track"></span>
+        Auto mode
+      </label>
+    </div>
+
+    <button class="new-project-btn" id="new-project-btn">
+      <span class="plus">+</span> New Project
+    </button>
+
+    <div class="tree-container" id="tree"></div>
+  </div>
+
+  <div class="main">
+    <div class="tab-bar" id="tab-bar"></div>
+
+    <div class="terminal-area" id="terminal-area">
+      <div class="empty-state" id="empty-state">
+        <div class="icon">&#9654;</div>
+        <p>Click a project to launch a sandbox</p>
+        <span class="hint">Each project opens in its own tab</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="notify-banner" id="notify-banner"></div>
+
+  <div class="modal-overlay" id="new-project-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>New Project</h2>
+        <button class="modal-close" id="modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <div class="form-group">
+            <label>Project name</label>
+            <input type="text" id="np-name" placeholder="my-app" autocomplete="off" />
+            <div class="form-error" id="np-error"></div>
+          </div>
+          <div class="form-group">
+            <label>Category</label>
+            <select id="np-category"></select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Description</label>
+          <textarea id="np-description" placeholder="A web application that..."></textarea>
+        </div>
+        <div class="form-group">
+          <label>Tech stack</label>
+          <select id="np-stack">
+            <option value="fastapi-vue-mongo">FastAPI + Vue 3 + MongoDB</option>
+            <option value="fastapi-vue-postgres">FastAPI + Vue 3 + PostgreSQL</option>
+            <option value="express-react-mongo">Express + React + MongoDB</option>
+            <option value="django-vue-postgres">Django + Vue 3 + PostgreSQL</option>
+            <option value="custom">Custom (edit CLAUDE.md manually)</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-cancel" id="np-cancel">Cancel</button>
+        <button class="btn btn-create" id="np-create">Create &amp; Launch</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ctx-menu" id="ctx-menu">
+    <div class="ctx-menu-item" id="ctx-copy">Copy <span class="shortcut">Ctrl+C</span></div>
+    <div class="ctx-menu-item" id="ctx-paste">Paste <span class="shortcut">Ctrl+V</span></div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11.0/lib/addon-web-links.min.js"></script>
+  <script>
+    const tabBar = document.getElementById("tab-bar");
+    const terminalArea = document.getElementById("terminal-area");
+    const emptyState = document.getElementById("empty-state");
+    const notifyBanner = document.getElementById("notify-banner");
+    const optDb = document.getElementById("opt-db");
+    const optDocker = document.getElementById("opt-docker");
+    const optAuto = document.getElementById("opt-auto");
+
+    // ── Session state ──
+    // Each session: { id, projectName, projectPath, ws, term, fitAddon, tabEl, paneEl, status }
+    const sessions = new Map();
+    let activeSessionId = null;
+    let sessionCounter = 0;
+
+    // ── Terminal theme ──
+    const THEME = {
+      background: "#0d1117",
+      foreground: "#c9d1d9",
+      cursor: "#c9d1d9",
+      selectionBackground: "#264f78",
+      black: "#484f58", red: "#ff7b72", green: "#3fb950",
+      yellow: "#d29922", blue: "#58a6ff", magenta: "#bc8cff",
+      cyan: "#39c5cf", white: "#b1bac4",
+      brightBlack: "#6e7681", brightRed: "#ffa198", brightGreen: "#56d364",
+      brightYellow: "#e3b341", brightBlue: "#79c0ff", brightMagenta: "#d2a8ff",
+      brightCyan: "#56d4dd", brightWhite: "#f0f6fc",
+    };
+
+    // ── Load project tree ──
+    async function loadProjects() {
+      const tree = document.getElementById("tree");
+      const res = await fetch("/api/projects");
+      const data = await res.json();
+      tree.innerHTML = "";
+
+      for (const [category, projects] of Object.entries(data).sort()) {
+        if (projects.length === 0) continue;
+
+        const cat = document.createElement("div");
+        const header = document.createElement("div");
+        header.className = "category-header";
+        header.innerHTML = `<span class="arrow">&#9660;</span> ${category}`;
+
+        const list = document.createElement("ul");
+        list.className = "project-list";
+
+        header.addEventListener("click", () => {
+          header.classList.toggle("collapsed");
+          list.classList.toggle("hidden");
+        });
+
+        for (const proj of projects) {
+          const li = document.createElement("li");
+          li.className = "project-item";
+          li.dataset.path = proj.path;
+
+          let badges = "";
+          if (proj.hasClaude) badges += '<span class="badge badge-claude">CLAUDE.md</span>';
+          if (proj.hasGit) badges += '<span class="badge badge-git">git</span>';
+          if (proj.hasDocker) badges += '<span class="badge badge-docker">docker</span>';
+
+          li.innerHTML = `
+            <span class="project-icon">&#128193;</span>
+            <div class="project-info">
+              <div class="project-name">${proj.name}</div>
+              <div class="project-badges">${badges}</div>
+            </div>
+          `;
+
+          li.addEventListener("click", () => openSession(proj));
+          list.appendChild(li);
+        }
+
+        cat.appendChild(header);
+        cat.appendChild(list);
+        tree.appendChild(cat);
+      }
+    }
+
+    // ── Open a new session (or focus existing) ──
+    function openSession(proj) {
+      // If already have a session for this project, just focus it
+      for (const [id, s] of sessions) {
+        if (s.projectPath === proj.path && s.status !== "exited") {
+          activateSession(id);
+          return;
+        }
+      }
+
+      const id = `session-${++sessionCounter}`;
+
+      // Create terminal
+      const term = new Terminal({
+        theme: THEME,
+        fontFamily: "'Cascadia Code', 'Fira Code', Consolas, monospace",
+        fontSize: 14,
+        cursorBlink: true,
+        scrollback: 10000,
+        smoothScrollDuration: 100,
+        fastScrollSensitivity: 3,
+      });
+
+      const fitAddon = new FitAddon.FitAddon();
+      term.loadAddon(fitAddon);
+      term.loadAddon(new WebLinksAddon.WebLinksAddon());
+
+      // Copy/paste: Ctrl+C (with selection) copies, Ctrl+V pastes
+      // Ctrl+Shift+C / Ctrl+Shift+V also work as alternatives
+      term.attachCustomKeyEventHandler((e) => {
+        // Only handle keydown
+        if (e.type !== "keydown") return true;
+
+        const ctrlOrMeta = e.ctrlKey || e.metaKey;
+
+        // Ctrl+C with selected text → copy, don't send SIGINT
+        if (ctrlOrMeta && e.key === "c" && term.hasSelection()) {
+          navigator.clipboard.writeText(term.getSelection());
+          term.clearSelection();
+          return false;
+        }
+
+        // Ctrl+Shift+C → always copy
+        if (ctrlOrMeta && e.shiftKey && e.key === "C") {
+          if (term.hasSelection()) {
+            navigator.clipboard.writeText(term.getSelection());
+            term.clearSelection();
+          }
+          return false;
+        }
+
+        // Ctrl+V or Ctrl+Shift+V → paste
+        if (ctrlOrMeta && (e.key === "v" || (e.shiftKey && e.key === "V"))) {
+          navigator.clipboard.readText().then((text) => {
+            if (text && session.ws.readyState === WebSocket.OPEN) {
+              session.ws.send(text);
+            }
+          });
+          return false;
+        }
+
+        return true;
+      });
+
+      // Create terminal pane
+      const pane = document.createElement("div");
+      pane.className = "terminal-pane";
+      pane.id = `pane-${id}`;
+      terminalArea.appendChild(pane);
+
+      term.open(pane);
+
+      // Create tab
+      const tab = document.createElement("div");
+      tab.className = "tab";
+      tab.innerHTML = `
+        <span class="tab-status connecting"></span>
+        <span class="tab-name">${proj.name}</span>
+        <span class="tab-attention">INPUT</span>
+        <span class="tab-close">&times;</span>
+      `;
+
+      tab.addEventListener("click", (e) => {
+        if (e.target.classList.contains("tab-close")) {
+          closeSession(id);
+        } else {
+          activateSession(id);
+        }
+      });
+
+      tabBar.appendChild(tab);
+
+      // Build WebSocket URL
+      const params = new URLSearchParams({ project: proj.path });
+      if (optDb.checked) params.set("db", "1");
+      if (optDocker.checked) params.set("docker", "1");
+      if (optAuto.checked) params.set("auto", "1");
+
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/?${params}`);
+
+      const session = {
+        id, projectName: proj.name, projectPath: proj.path,
+        ws, term, fitAddon, tabEl: tab, paneEl: pane,
+        status: "connecting",
+      };
+
+      sessions.set(id, session);
+
+      ws.onopen = () => {
+        updateSessionStatus(id, "working");
+        ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+      };
+
+      ws.onmessage = (e) => {
+        try {
+          const msg = JSON.parse(e.data);
+          if (msg.type === "output") {
+            term.write(msg.data);
+          } else if (msg.type === "status") {
+            updateSessionStatus(id, msg.status);
+          }
+        } catch {
+          // Shouldn't happen with new protocol, but handle raw strings
+          term.write(e.data);
+        }
+      };
+
+      ws.onclose = () => {
+        updateSessionStatus(id, "exited");
+      };
+
+      ws.onerror = () => {
+        updateSessionStatus(id, "exited");
+      };
+
+      term.onData((data) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(data);
+        }
+      });
+
+      term.onResize(({ cols, rows }) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "resize", cols, rows }));
+        }
+      });
+
+      activateSession(id);
+    }
+
+    // ── Activate a session tab ──
+    function activateSession(id) {
+      const session = sessions.get(id);
+      if (!session) return;
+
+      activeSessionId = id;
+      emptyState.style.display = "none";
+
+      // Clear "needs attention" when focused
+      session.tabEl.classList.remove("needs-input");
+
+      // Update tabs
+      for (const [sid, s] of sessions) {
+        s.tabEl.classList.toggle("active", sid === id);
+        s.paneEl.classList.toggle("active", sid === id);
+      }
+
+      // Fit terminal after pane becomes visible
+      requestAnimationFrame(() => {
+        session.fitAddon.fit();
+        session.term.focus();
+      });
+
+      hideNotification();
+    }
+
+    // ── Close a session ──
+    function closeSession(id) {
+      const session = sessions.get(id);
+      if (!session) return;
+
+      if (session.ws.readyState === WebSocket.OPEN) {
+        session.ws.close();
+      }
+
+      session.term.dispose();
+      session.tabEl.remove();
+      session.paneEl.remove();
+      sessions.delete(id);
+
+      // Activate another tab if this was active
+      if (activeSessionId === id) {
+        activeSessionId = null;
+        const remaining = [...sessions.keys()];
+        if (remaining.length > 0) {
+          activateSession(remaining[remaining.length - 1]);
+        } else {
+          emptyState.style.display = "flex";
+        }
+      }
+    }
+
+    // ── Update session status + tab indicator ──
+    function updateSessionStatus(id, status) {
+      const session = sessions.get(id);
+      if (!session) return;
+
+      const prevStatus = session.status;
+      session.status = status;
+
+      // Update tab dot
+      const dot = session.tabEl.querySelector(".tab-status");
+      dot.className = `tab-status ${status}`;
+
+      // If waiting for input on a non-active tab, flag it
+      if (status === "waiting" && id !== activeSessionId) {
+        session.tabEl.classList.add("needs-input");
+        showNotification(`${session.projectName} needs input`);
+      }
+
+      // If it was waiting and now working, clear the flag
+      if (status === "working") {
+        session.tabEl.classList.remove("needs-input");
+      }
+
+      // Update page title
+      updatePageTitle();
+    }
+
+    // ── Notification banner ──
+    let notifyTimeout = null;
+
+    function showNotification(msg) {
+      notifyBanner.textContent = msg;
+      notifyBanner.classList.add("show");
+
+      if (notifyTimeout) clearTimeout(notifyTimeout);
+      notifyTimeout = setTimeout(hideNotification, 5000);
+
+      // Also try browser notification if we have permission
+      if (Notification.permission === "granted") {
+        new Notification("Claude Sandbox", { body: msg, tag: "sandbox-input" });
+      }
+    }
+
+    function hideNotification() {
+      notifyBanner.classList.remove("show");
+    }
+
+    notifyBanner.addEventListener("click", () => {
+      // Find the session that needs input and switch to it
+      for (const [id, s] of sessions) {
+        if (s.status === "waiting" && id !== activeSessionId) {
+          activateSession(id);
+          return;
+        }
+      }
+      hideNotification();
+    });
+
+    // ── Page title shows attention count ──
+    function updatePageTitle() {
+      let waitingCount = 0;
+      for (const s of sessions.values()) {
+        if (s.status === "waiting" && s.id !== activeSessionId) waitingCount++;
+      }
+      document.title = waitingCount > 0
+        ? `(${waitingCount}) Claude Sandbox Launcher`
+        : "Claude Sandbox Launcher";
+    }
+
+    // ── Resize all terminals on window resize ──
+    window.addEventListener("resize", () => {
+      for (const s of sessions.values()) {
+        if (s.paneEl.classList.contains("active")) {
+          s.fitAddon.fit();
+        }
+      }
+    });
+
+    // ── Request notification permission ──
+    if ("Notification" in window && Notification.permission === "default") {
+      // Ask on first interaction
+      document.addEventListener("click", function once() {
+        Notification.requestPermission();
+        document.removeEventListener("click", once);
+      });
+    }
+
+    // ── Right-click context menu ──
+    const ctxMenu = document.getElementById("ctx-menu");
+
+    terminalArea.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const session = activeSessionId ? sessions.get(activeSessionId) : null;
+      if (!session) return;
+
+      ctxMenu.style.left = `${e.clientX}px`;
+      ctxMenu.style.top = `${e.clientY}px`;
+      ctxMenu.classList.add("show");
+    });
+
+    document.addEventListener("click", () => ctxMenu.classList.remove("show"));
+
+    document.getElementById("ctx-copy").addEventListener("click", () => {
+      const session = activeSessionId ? sessions.get(activeSessionId) : null;
+      if (session && session.term.hasSelection()) {
+        navigator.clipboard.writeText(session.term.getSelection());
+        session.term.clearSelection();
+      }
+    });
+
+    document.getElementById("ctx-paste").addEventListener("click", () => {
+      const session = activeSessionId ? sessions.get(activeSessionId) : null;
+      if (!session) return;
+      navigator.clipboard.readText().then((text) => {
+        if (text && session.ws.readyState === WebSocket.OPEN) {
+          session.ws.send(text);
+        }
+      });
+    });
+
+    // ── New project modal ──
+    const newProjectModal = document.getElementById("new-project-modal");
+    const npName = document.getElementById("np-name");
+    const npCategory = document.getElementById("np-category");
+    const npDescription = document.getElementById("np-description");
+    const npStack = document.getElementById("np-stack");
+    const npError = document.getElementById("np-error");
+    const npCreateBtn = document.getElementById("np-create");
+
+    async function loadCategories() {
+      const res = await fetch("/api/categories");
+      const cats = await res.json();
+      npCategory.innerHTML = cats
+        .map((c) => `<option value="${c}">${c}</option>`)
+        .join("");
+      // Add "new category" option
+      npCategory.innerHTML += '<option value="__new__">+ New category...</option>';
+    }
+
+    function openNewProjectModal() {
+      loadCategories();
+      npName.value = "";
+      npDescription.value = "";
+      npStack.value = "fastapi-vue-mongo";
+      npError.style.display = "none";
+      npCreateBtn.disabled = false;
+      npCreateBtn.textContent = "Create & Launch";
+      newProjectModal.classList.add("show");
+      setTimeout(() => npName.focus(), 100);
+    }
+
+    function closeModal() {
+      newProjectModal.classList.remove("show");
+    }
+
+    document.getElementById("new-project-btn").addEventListener("click", openNewProjectModal);
+    document.getElementById("modal-close").addEventListener("click", closeModal);
+    document.getElementById("np-cancel").addEventListener("click", closeModal);
+
+    newProjectModal.addEventListener("click", (e) => {
+      if (e.target === newProjectModal) closeModal();
+    });
+
+    // Handle "new category" selection
+    npCategory.addEventListener("change", () => {
+      if (npCategory.value === "__new__") {
+        const newCat = prompt("Category name (e.g. personal, work, tools):");
+        if (newCat && /^[a-zA-Z0-9_-]+$/.test(newCat)) {
+          const opt = document.createElement("option");
+          opt.value = newCat;
+          opt.textContent = newCat;
+          npCategory.insertBefore(opt, npCategory.lastElementChild);
+          npCategory.value = newCat;
+        } else {
+          npCategory.value = npCategory.options[0].value;
+        }
+      }
+    });
+
+    npCreateBtn.addEventListener("click", async () => {
+      const name = npName.value.trim();
+      if (!name) {
+        npError.textContent = "Project name is required";
+        npError.style.display = "block";
+        npName.focus();
+        return;
+      }
+
+      if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
+        npError.textContent = "Only letters, numbers, hyphens, and underscores";
+        npError.style.display = "block";
+        npName.focus();
+        return;
+      }
+
+      npError.style.display = "none";
+      npCreateBtn.disabled = true;
+      npCreateBtn.textContent = "Creating...";
+
+      try {
+        const res = await fetch("/api/projects", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            category: npCategory.value,
+            description: npDescription.value.trim(),
+            stack: npStack.value,
+          }),
+        });
+
+        const data = await res.json();
+
+        if (!res.ok) {
+          npError.textContent = data.error;
+          npError.style.display = "block";
+          npCreateBtn.disabled = false;
+          npCreateBtn.textContent = "Create & Launch";
+          return;
+        }
+
+        closeModal();
+        await loadProjects();
+        openSession(data);
+      } catch (err) {
+        npError.textContent = "Failed to create project";
+        npError.style.display = "block";
+        npCreateBtn.disabled = false;
+        npCreateBtn.textContent = "Create & Launch";
+      }
+    });
+
+    // Enter key submits the modal
+    npName.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") npCreateBtn.click();
+    });
+
+    // ── Init ──
+    loadProjects();
+  </script>
+</body>
+</html>
